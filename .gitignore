@@ -1,0 +1,24 @@
+# Dependencies
+/node_modules/
+/vendor/
+
+# Production Build
+/dist/
+
+# Environment Variables
+.env
+.env.local
+.env.*.local
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Logs & Temp
+*.log
+*.tmp
+*.bak
