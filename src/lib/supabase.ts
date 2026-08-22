@@ -315,3 +315,80 @@ export async function pushAllLocalToCloud(local: {
 
   return true;
 }
+
+/**
+ * Asynchronous background sync for a single transaction addition
+ */
+export async function cloudSyncAddTransaction(tx: Transaction, updatedWallets: Wallet[]) {
+  const client = getSupabase();
+  if (!client) return;
+
+  try {
+    // 1. Insert transaction
+    await client.from('transactions').upsert({
+      id: tx.id,
+      type: tx.type,
+      amount: tx.amount,
+      admin_fee: tx.adminFee || 0,
+      description: tx.description,
+      category: tx.category,
+      subcategory: tx.subcategory || null,
+      wallet_id: tx.walletId,
+      to_wallet_id: tx.toWalletId || null,
+      date: tx.date,
+      notes: tx.notes || null,
+      tags: tx.tags || [],
+    });
+
+    // 2. Update wallet balances
+    const relevantWallets = updatedWallets.filter(
+      (w) => w.id === tx.walletId || w.id === tx.toWalletId
+    );
+    if (relevantWallets.length > 0) {
+      await client.from('wallets').upsert(
+        relevantWallets.map((w) => ({
+          id: w.id,
+          name: w.name,
+          type: w.type,
+          category_group: w.categoryGroup,
+          balance: w.balance,
+          currency: w.currency,
+          color: w.color,
+          icon: w.icon,
+          account_number: w.accountNumber || null,
+        }))
+      );
+    }
+  } catch (err) {
+    console.warn('Background Supabase sync add transaction failed:', err);
+  }
+}
+
+/**
+ * Asynchronous background sync for deleting a transaction
+ */
+export async function cloudSyncDeleteTransaction(txId: string, updatedWallets: Wallet[]) {
+  const client = getSupabase();
+  if (!client) return;
+
+  try {
+    await client.from('transactions').delete().eq('id', txId);
+    if (updatedWallets.length > 0) {
+      await client.from('wallets').upsert(
+        updatedWallets.map((w) => ({
+          id: w.id,
+          name: w.name,
+          type: w.type,
+          category_group: w.categoryGroup,
+          balance: w.balance,
+          currency: w.currency,
+          color: w.color,
+          icon: w.icon,
+          account_number: w.accountNumber || null,
+        }))
+      );
+    }
+  } catch (err) {
+    console.warn('Background Supabase sync delete transaction failed:', err);
+  }
+}

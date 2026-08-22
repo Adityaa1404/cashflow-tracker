@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import {
   Wallet,
   Category,
@@ -21,6 +21,12 @@ import {
   INITIAL_QUICK_TEMPLATES,
 } from '../data/initialData';
 import { FullBackupPayload } from '../utils/exporter';
+import {
+  getSupabase,
+  fetchAllCloudData,
+  cloudSyncAddTransaction,
+  cloudSyncDeleteTransaction,
+} from '../lib/supabase';
 
 interface UndoSnapshot {
   transaction: Transaction;
@@ -92,9 +98,10 @@ interface FinanceContextType {
   addQuickTemplate: (template: Omit<QuickRepeatTemplate, 'id'>) => void;
   deleteQuickTemplate: (id: string) => void;
 
-  // Backup / Reset
+  // Backup / Reset / Cloud Sync
   importFullData: (data: FullBackupPayload) => void;
   resetToDefaults: () => void;
+  refreshFromCloud: () => Promise<void>;
 }
 
 const FinanceContext = createContext<FinanceContextType | undefined>(undefined);
@@ -157,11 +164,54 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const togglePrivacyMode = () => setPrivacyMode((prev) => !prev);
 
-  const showToast = (message: string, type: 'success' | 'info' | 'warning' | 'error' = 'success', showUndo = false) => {
+  const showToast = useCallback((message: string, type: 'success' | 'info' | 'warning' | 'error' = 'success', showUndo = false) => {
     setToast({ id: Date.now().toString(), message, type, showUndo });
-  };
+  }, []);
 
   const clearToast = () => setToast(null);
+
+  // Background Cloud Initial Sync
+  const refreshFromCloud = useCallback(async () => {
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    try {
+      const cloudData = await fetchAllCloudData();
+      if (cloudData && (cloudData.wallets.length > 0 || cloudData.transactions.length > 0)) {
+        if (cloudData.wallets.length > 0) setWallets(cloudData.wallets);
+        if (cloudData.categories.length > 0) setCategories(cloudData.categories);
+        if (cloudData.transactions.length > 0) setTransactions(cloudData.transactions);
+        if (cloudData.budgets.length > 0) setBudgets(cloudData.budgets);
+        if (cloudData.savingsGoals.length > 0) setSavingsGoals(cloudData.savingsGoals);
+        if (cloudData.debtsLoans.length > 0) setDebtsLoans(cloudData.debtsLoans);
+        if (cloudData.recurringBills.length > 0) setRecurringBills(cloudData.recurringBills);
+        if (cloudData.quickTemplates.length > 0) setQuickTemplates(cloudData.quickTemplates);
+      }
+    } catch (err) {
+      console.warn('Auto cloud sync fetch error:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshFromCloud();
+  }, [refreshFromCloud]);
+
+  // Realtime Supabase Subscription
+  useEffect(() => {
+    const supabase = getSupabase();
+    if (!supabase) return;
+
+    const channel = supabase
+      .channel('schema-db-changes')
+      .on('postgres_changes', { event: '*', schema: 'public' }, () => {
+        refreshFromCloud();
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [refreshFromCloud]);
 
   // 1. Add Transaction
   const addTransaction = (txData: Omit<Transaction, 'id' | 'createdAt'>): Transaction => {
@@ -178,31 +228,30 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       message: `Transaksi "${newTx.description}" dicatat`,
     });
 
-    // Update wallet balances
+    let updatedWallets: Wallet[] = [];
+
+    // Update wallet balances locally
     setWallets((prevWallets) => {
-      return prevWallets.map((w) => {
+      updatedWallets = prevWallets.map((w) => {
         if (newTx.type === 'expense') {
-          if (w.id === newTx.walletId) {
-            return { ...w, balance: w.balance - newTx.amount };
-          }
+          if (w.id === newTx.walletId) return { ...w, balance: w.balance - newTx.amount };
         } else if (newTx.type === 'income') {
-          if (w.id === newTx.walletId) {
-            return { ...w, balance: w.balance + newTx.amount };
-          }
+          if (w.id === newTx.walletId) return { ...w, balance: w.balance + newTx.amount };
         } else if (newTx.type === 'transfer') {
           const fee = newTx.adminFee || 0;
-          if (w.id === newTx.walletId) {
-            return { ...w, balance: w.balance - (newTx.amount + fee) };
-          }
-          if (w.id === newTx.toWalletId) {
-            return { ...w, balance: w.balance + newTx.amount };
-          }
+          if (w.id === newTx.walletId) return { ...w, balance: w.balance - (newTx.amount + fee) };
+          if (w.id === newTx.toWalletId) return { ...w, balance: w.balance + newTx.amount };
         }
         return w;
       });
+      return updatedWallets;
     });
 
     setTransactions((prev) => [newTx, ...prev]);
+
+    // Asynchronous Cloud Sync
+    cloudSyncAddTransaction(newTx, updatedWallets);
+
     showToast(`Transaksi berhasil dicatat`, 'success', true);
     return newTx;
   };
@@ -215,6 +264,10 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setTransactions((prev) => prev.filter((t) => t.id !== transaction.id));
     setWallets(prevWallets);
     setUndoSnapshot(null);
+
+    // Sync deletion to cloud
+    cloudSyncDeleteTransaction(transaction.id, prevWallets);
+
     showToast(`Transaksi "${transaction.description}" telah dibatalkan.`, 'info');
   };
 
@@ -223,9 +276,11 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const tx = transactions.find((t) => t.id === id);
     if (!tx) return;
 
+    let updatedWallets: Wallet[] = [];
+
     // Reverse wallet balance impacts
     setWallets((prevWallets) => {
-      return prevWallets.map((w) => {
+      updatedWallets = prevWallets.map((w) => {
         if (tx.type === 'expense') {
           if (w.id === tx.walletId) return { ...w, balance: w.balance + tx.amount };
         } else if (tx.type === 'income') {
@@ -237,15 +292,19 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         return w;
       });
+      return updatedWallets;
     });
 
     setTransactions((prev) => prev.filter((t) => t.id !== id));
+
+    // Sync deletion to cloud
+    cloudSyncDeleteTransaction(id, updatedWallets);
+
     showToast(`Transaksi dihapus`, 'info');
   };
 
   // Update Transaction
   const updateTransaction = (id: string, txData: Partial<Transaction>) => {
-    // For simplicity, remove old effect and apply new
     const oldTx = transactions.find((t) => t.id === id);
     if (!oldTx) return;
 
@@ -285,6 +344,14 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
 
     setTransactions((prev) => [newTx, ...prev]);
+
+    // Cloud sync
+    const client = getSupabase();
+    if (client) {
+      client.from('wallets').upsert({ id: walletId, balance: realBalance }).then(() => {}, console.warn);
+      client.from('transactions').upsert(newTx).then(() => {}, console.warn);
+    }
+
     showToast(`Saldo ${targetWallet.name} berhasil disesuaikan!`, 'success');
   };
 
@@ -295,6 +362,22 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       id: `w-${Date.now()}`,
     };
     setWallets((prev) => [...prev, newW]);
+
+    const client = getSupabase();
+    if (client) {
+      client.from('wallets').upsert({
+        id: newW.id,
+        name: newW.name,
+        type: newW.type,
+        category_group: newW.categoryGroup,
+        balance: newW.balance,
+        currency: newW.currency,
+        color: newW.color,
+        icon: newW.icon,
+        account_number: newW.accountNumber || null,
+      }).then(() => {}, console.warn);
+    }
+
     showToast(`Dompet "${newW.name}" ditambahkan`, 'success');
   };
 
@@ -305,6 +388,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteWallet = (id: string) => {
     setWallets((prev) => prev.filter((w) => w.id !== id));
+    const client = getSupabase();
+    if (client) client.from('wallets').delete().eq('id', id).then(() => {}, console.warn);
     showToast(`Dompet dihapus`, 'info');
   };
 
@@ -312,6 +397,20 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const addGoal = (goalData: Omit<SavingsGoal, 'id'>) => {
     const newG: SavingsGoal = { ...goalData, id: `g-${Date.now()}` };
     setSavingsGoals((prev) => [...prev, newG]);
+
+    const client = getSupabase();
+    if (client) {
+      client.from('savings_goals').upsert({
+        id: newG.id,
+        name: newG.name,
+        target_amount: newG.targetAmount,
+        current_amount: newG.currentAmount,
+        target_date: newG.targetDate || null,
+        color: newG.color,
+        icon: newG.icon,
+      }).then(() => {}, console.warn);
+    }
+
     showToast(`Target Tabungan "${newG.name}" dibuat`, 'success');
   };
 
@@ -325,11 +424,9 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return;
     }
 
-    // Deduct wallet & add to goal
     setWallets((prev) => prev.map((w) => (w.id === walletId ? { ...w, balance: w.balance - amount } : w)));
     setSavingsGoals((prev) => prev.map((g) => (g.id === goalId ? { ...g, currentAmount: g.currentAmount + amount } : g)));
 
-    // Record as transfer transaction
     const newTx: Transaction = {
       id: `tx-goal-${Date.now()}`,
       type: 'transfer',
@@ -341,11 +438,21 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       createdAt: new Date().toISOString(),
     };
     setTransactions((prev) => [newTx, ...prev]);
+
+    const client = getSupabase();
+    if (client) {
+      client.from('wallets').upsert({ id: walletId, balance: sourceW.balance - amount }).then(() => {}, console.warn);
+      client.from('savings_goals').upsert({ id: goalId, current_amount: goal.currentAmount + amount }).then(() => {}, console.warn);
+      client.from('transactions').upsert(newTx).then(() => {}, console.warn);
+    }
+
     showToast(`Rp ${amount.toLocaleString('id-ID')} berhasil disisihkan ke ${goal.name}`, 'success');
   };
 
   const deleteGoal = (id: string) => {
     setSavingsGoals((prev) => prev.filter((g) => g.id !== id));
+    const client = getSupabase();
+    if (client) client.from('savings_goals').delete().eq('id', id).then(() => {}, console.warn);
     showToast(`Target tabungan dihapus`, 'info');
   };
 
@@ -360,7 +467,6 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
     setDebtsLoans((prev) => [newDL, ...prev]);
 
-    // If loan (talangan saya ke teman), deduct source wallet
     if (newDL.type === 'loan' && newDL.walletId) {
       setWallets((prev) => prev.map((w) => (w.id === newDL.walletId ? { ...w, balance: w.balance - newDL.amount } : w)));
       const newTx: Transaction = {
@@ -377,6 +483,21 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setTransactions((prev) => [newTx, ...prev]);
     }
 
+    const client = getSupabase();
+    if (client) {
+      client.from('debts_loans').upsert({
+        id: newDL.id,
+        person_name: newDL.personName,
+        type: newDL.type,
+        amount: newDL.amount,
+        paid_amount: 0,
+        due_date: newDL.dueDate || null,
+        notes: newDL.notes || null,
+        status: 'active',
+        wallet_id: newDL.walletId || null,
+      }).then(() => {}, console.warn);
+    }
+
     showToast(`Catatan ${newDL.type === 'loan' ? 'Piutang/Talangan' : 'Utang'} dibuat`, 'success');
   };
 
@@ -391,7 +512,6 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       prev.map((d) => (d.id === debtId ? { ...d, paidAmount: newPaid, status: isSettled ? 'settled' : 'active' } : d))
     );
 
-    // If loan repayment (teman bayar utang ke saya), add to wallet & record income
     if (item.type === 'loan') {
       setWallets((prev) => prev.map((w) => (w.id === walletId ? { ...w, balance: w.balance + amountPaid } : w)));
       const newTx: Transaction = {
@@ -407,11 +527,18 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setTransactions((prev) => [newTx, ...prev]);
     }
 
+    const client = getSupabase();
+    if (client) {
+      client.from('debts_loans').upsert({ id: debtId, paid_amount: newPaid, status: isSettled ? 'settled' : 'active' }).then(() => {}, console.warn);
+    }
+
     showToast(`Pembayaran Rp ${amountPaid.toLocaleString('id-ID')} dicatat!`, 'success');
   };
 
   const deleteDebtLoan = (id: string) => {
     setDebtsLoans((prev) => prev.filter((d) => d.id !== id));
+    const client = getSupabase();
+    if (client) client.from('debts_loans').delete().eq('id', id).then(() => {}, console.warn);
     showToast(`Catatan utang/piutang dihapus`, 'info');
   };
 
@@ -423,6 +550,21 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       isPaidThisMonth: false,
     };
     setRecurringBills((prev) => [...prev, newBill]);
+
+    const client = getSupabase();
+    if (client) {
+      client.from('recurring_bills').upsert({
+        id: newBill.id,
+        name: newBill.name,
+        amount: newBill.amount,
+        due_day: newBill.dueDay,
+        category: newBill.category,
+        wallet_id: newBill.walletId,
+        icon: newBill.icon,
+        is_paid_this_month: false,
+      }).then(() => {}, console.warn);
+    }
+
     showToast(`Tagihan rutin "${newBill.name}" ditambahkan`, 'success');
   };
 
@@ -432,14 +574,12 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const selectedWallet = walletId || bill.walletId;
 
-    // Mark as paid
     const now = new Date();
     const period = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
     setRecurringBills((prev) =>
       prev.map((b) => (b.id === billId ? { ...b, isPaidThisMonth: true, lastPaidPeriod: period } : b))
     );
 
-    // Record expense transaction
     addTransaction({
       type: 'expense',
       amount: bill.amount,
@@ -449,10 +589,17 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
       date: new Date().toISOString(),
       notes: `Tagihan Rutin Periode ${period}`,
     });
+
+    const client = getSupabase();
+    if (client) {
+      client.from('recurring_bills').upsert({ id: billId, is_paid_this_month: true, last_paid_period: period }).then(() => {}, console.warn);
+    }
   };
 
   const deleteRecurringBill = (id: string) => {
     setRecurringBills((prev) => prev.filter((b) => b.id !== id));
+    const client = getSupabase();
+    if (client) client.from('recurring_bills').delete().eq('id', id).then(() => {}, console.warn);
     showToast(`Tagihan rutin dihapus`, 'info');
   };
 
@@ -460,6 +607,17 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const addBudget = (budgetData: Omit<Budget, 'id'>) => {
     const newB: Budget = { ...budgetData, id: `b-${Date.now()}` };
     setBudgets((prev) => [...prev.filter((b) => b.categoryId !== newB.categoryId), newB]);
+
+    const client = getSupabase();
+    if (client) {
+      client.from('budgets').upsert({
+        id: newB.id,
+        category_id: newB.categoryId,
+        monthly_limit: newB.monthlyLimit,
+        period: newB.period,
+      }).then(() => {}, console.warn);
+    }
+
     showToast(`Budget "${newB.categoryId}" disimpan`, 'success');
   };
 
@@ -470,6 +628,8 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteBudget = (id: string) => {
     setBudgets((prev) => prev.filter((b) => b.id !== id));
+    const client = getSupabase();
+    if (client) client.from('budgets').delete().eq('id', id).then(() => {}, console.warn);
     showToast(`Budget dihapus`, 'info');
   };
 
@@ -553,6 +713,7 @@ export const FinanceProvider: React.FC<{ children: React.ReactNode }> = ({ child
         deleteQuickTemplate,
         importFullData,
         resetToDefaults,
+        refreshFromCloud,
       }}
     >
       {children}
